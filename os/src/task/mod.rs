@@ -14,7 +14,9 @@ mod switch;
 #[allow(clippy::module_inception)]
 mod task;
 
+use crate::config::{MAX_SYSCALL_NUM, PAGE_SIZE};
 use crate::loader::{get_app_data, get_num_app};
+use crate::mm::{MapPermission, PTEFlags, VirtAddr, VirtPageNum};
 use crate::sync::UPSafeCell;
 use crate::trap::TrapContext;
 use alloc::vec::Vec;
@@ -133,6 +135,132 @@ impl TaskManager {
         inner.tasks[cur].change_program_brk(size)
     }
 
+    /// Increase the syscall count of the current 'Running' task.
+    fn increment_syscall_count(&self, syscall_id: usize) {
+        let mut inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        if syscall_id < MAX_SYSCALL_NUM {
+            inner.tasks[cur].syscall_count[syscall_id] += 1;
+        }
+    }
+
+    /// Get the syscall count of the current 'Running' task.
+    fn get_current_syscall_count(&self, syscall_id: usize) -> u32 {
+        let inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        if syscall_id < MAX_SYSCALL_NUM {
+            inner.tasks[cur].syscall_count[syscall_id]
+        } else {
+            0
+        }
+    }
+
+    /// Map a new framed area for the current 'Running' task (mmap).
+    fn mmap_current(&self, start: usize, len: usize, port: usize) -> isize {
+        if len == 0 {
+            return -1;
+        }
+        if port == 0 || (port & !0x7) != 0 {
+            return -1;
+        }
+        let mut map_perm = MapPermission::U;
+        if port & 0x1 != 0 {
+            map_perm |= MapPermission::R;
+        }
+        if port & 0x2 != 0 {
+            map_perm |= MapPermission::W;
+        }
+        if port & 0x4 != 0 {
+            map_perm |= MapPermission::X;
+        }
+        let mut inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        let task = &mut inner.tasks[cur];
+        let memory_set = &mut task.memory_set;
+        let (start_vpn, end_vpn) = if start == 0 {
+            // choose a free page range for the caller
+            let pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+            let mut cand = VirtAddr::from(0x1_0000_0000usize).floor();
+            loop {
+                let end = VirtPageNum(cand.0 + pages);
+                if !memory_set.has_overlap(cand, end) {
+                    break (cand, end);
+                }
+                cand = VirtPageNum(cand.0 + 1);
+            }
+        } else {
+            let start_va = VirtAddr::from(start);
+            if start_va.page_offset() != 0 {
+                return -1;
+            }
+            (start_va.floor(), VirtAddr::from(start + len).ceil())
+        };
+        if memory_set.has_overlap(start_vpn, end_vpn) {
+            return -1;
+        }
+        memory_set.insert_framed_area(start_vpn.into(), end_vpn.into(), map_perm);
+        if start == 0 {
+            (start_vpn.0 << 12) as isize
+        } else {
+            0
+        }
+    }
+
+    /// Unmap the framed area of the current 'Running' task with exactly the given range.
+    fn munmap_current(&self, start: usize, len: usize) -> isize {
+        if len == 0 {
+            return -1;
+        }
+        let start_va = VirtAddr::from(start);
+        if start_va.page_offset() != 0 {
+            return -1;
+        }
+        let end_va = VirtAddr::from(start + len);
+        let mut inner = self.inner.exclusive_access();
+        let cur = inner.current_task;
+        let task = &mut inner.tasks[cur];
+        match task.memory_set.remove_framed_area(start_va, end_va) {
+            Some(()) => 0,
+            None => -1,
+        }
+    }
+
+    /// Read/write one byte of the current task's user memory through the page table (trace).
+    /// Returns the byte value on read, 0 on successful write, -1 if the address
+    /// is unmapped or lacks the required permission.
+    fn trace_current(&self, addr: usize, write: bool, data: u8) -> isize {
+        let inner = self.inner.exclusive_access();
+        let task = &inner.tasks[inner.current_task];
+        let memory_set = &task.memory_set;
+        let va = VirtAddr::from(addr);
+        let vpn = va.floor();
+        match memory_set.translate(vpn) {
+            Some(pte) => {
+                if !pte.is_valid() {
+                    return -1;
+                }
+                let flags = pte.flags();
+                if write {
+                    if !flags.contains(PTEFlags::W) {
+                        return -1;
+                    }
+                } else if !flags.contains(PTEFlags::R) {
+                    return -1;
+                }
+                let byte_ptr = (pte.ppn().0 << 12 | va.page_offset()) as *mut u8;
+                unsafe {
+                    if write {
+                        byte_ptr.write_volatile(data);
+                        0
+                    } else {
+                        byte_ptr.read_volatile() as isize
+                    }
+                }
+            }
+            None => -1,
+        }
+    }
+
     /// Switch current `Running` task to the task we have found,
     /// or there is no `Ready` task and we can exit with all applications completed
     fn run_next_task(&self) {
@@ -201,4 +329,29 @@ pub fn current_trap_cx() -> &'static mut TrapContext {
 /// Change the current 'Running' task's program break
 pub fn change_program_brk(size: i32) -> Option<usize> {
     TASK_MANAGER.change_current_program_brk(size)
+}
+
+/// Map a new framed area for the current 'Running' task (mmap).
+pub fn mmap_current(start: usize, len: usize, port: usize) -> isize {
+    TASK_MANAGER.mmap_current(start, len, port)
+}
+
+/// Unmap the framed area of the current 'Running' task with exactly the given range.
+pub fn munmap_current(start: usize, len: usize) -> isize {
+    TASK_MANAGER.munmap_current(start, len)
+}
+
+/// Read/write one byte of the current task's user memory through the page table (trace).
+pub fn trace_current(addr: usize, write: bool, data: u8) -> isize {
+    TASK_MANAGER.trace_current(addr, write, data)
+}
+
+/// Increase the syscall count of the current 'Running' task.
+pub fn increment_syscall_count(syscall_id: usize) {
+    TASK_MANAGER.increment_syscall_count(syscall_id)
+}
+
+/// Get the syscall count of the current 'Running' task.
+pub fn get_current_syscall_count(syscall_id: usize) -> u32 {
+    TASK_MANAGER.get_current_syscall_count(syscall_id)
 }

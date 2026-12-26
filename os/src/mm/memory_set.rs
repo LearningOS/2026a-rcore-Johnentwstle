@@ -63,6 +63,25 @@ impl MemorySet {
             None,
         );
     }
+    /// Check whether the given virtual page range overlaps any existing area.
+    pub fn has_overlap(&self, start_vpn: VirtPageNum, end_vpn: VirtPageNum) -> bool {
+        self.areas.iter().any(|area| {
+            let a_start = area.vpn_range.get_start();
+            let a_end = area.vpn_range.get_end();
+            a_start < end_vpn && start_vpn < a_end
+        })
+    }
+    /// Remove the framed area whose range is exactly the given one, unmap its pages.
+    pub fn remove_framed_area(&mut self, start_va: VirtAddr, end_va: VirtAddr) -> Option<()> {
+        let start_vpn = start_va.floor();
+        let end_vpn = end_va.ceil();
+        let idx = self.areas.iter().position(|area| {
+            area.vpn_range.get_start() == start_vpn && area.vpn_range.get_end() == end_vpn
+        })?;
+        let mut area = self.areas.remove(idx);
+        area.unmap(&mut self.page_table);
+        Some(())
+    }
     fn push(&mut self, mut map_area: MapArea, data: Option<&[u8]>) {
         map_area.map(&mut self.page_table);
         if let Some(data) = data {
