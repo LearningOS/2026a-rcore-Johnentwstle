@@ -70,7 +70,9 @@ fn trace_current(&self, addr: usize, write: bool, data: u8) -> isize {
 ```
 
 内核地址（如 `0x80200000`）不在用户页表里，`translate` 返回 `None`，因此返回 -1——这正好满足
-`ch4_trace1` 的 `trace_read(0x80200000) == None` 断言。系统调用计数机制沿用 Lab1（在分发入口计数）。
+`ch4_trace1` 的 `trace_read(0x80200000) == None` 断言。另外，用户态地址必须是 SV39 低半区规范地址
+（小于 `2^38`）：对于 `isize::MAX` 这类非规范高地址，软件页表遍历的 VPN 索引会回绕命中 trampoline 页表项，
+所以入口处先判断 `addr >= (1 << 38)` 直接返回 -1。系统调用计数机制沿用 Lab1（在分发入口计数）。
 
 ### 3. `sys_mmap`
 

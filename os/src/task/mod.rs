@@ -229,6 +229,10 @@ impl TaskManager {
     /// Returns the byte value on read, 0 on successful write, -1 if the address
     /// is unmapped or lacks the required permission.
     fn trace_current(&self, addr: usize, write: bool, data: u8) -> isize {
+        // SV39 低半区规范地址：用户态地址必须小于 2^38，否则软件页表遍历会高位回绕
+        if addr >= (1usize << 38) {
+            return -1;
+        }
         let inner = self.inner.exclusive_access();
         let task = &inner.tasks[inner.current_task];
         let memory_set = &task.memory_set;
