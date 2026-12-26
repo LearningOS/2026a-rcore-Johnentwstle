@@ -4,7 +4,7 @@ use super::{frame_alloc, FrameTracker};
 use super::{PTEFlags, PageTable, PageTableEntry};
 use super::{PhysAddr, PhysPageNum, VirtAddr, VirtPageNum};
 use super::{StepByOne, VPNRange};
-use crate::config::{MEMORY_END, MMIO, PAGE_SIZE, TRAMPOLINE};
+use crate::config::{MEMORY_END, MMIO, PAGE_SIZE, TRAMPOLINE, USER_HEAP_BASE};
 use crate::sync::UPSafeCell;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
@@ -68,6 +68,28 @@ impl MemorySet {
             MapArea::new(start_va, end_va, MapType::Framed, permission),
             None,
         );
+    }
+    /// Check whether the given virtual page range overlaps any existing area.
+    pub fn has_overlap(&self, start_vpn: VirtPageNum, end_vpn: VirtPageNum) -> bool {
+        self.areas.iter().any(|area| {
+            let a_start = area.vpn_range.get_start();
+            let a_end = area.vpn_range.get_end();
+            a_start < end_vpn && start_vpn < a_end
+        })
+    }
+    /// Remove the framed area whose range is exactly the given one, unmap its pages.
+    pub fn remove_framed_area(&mut self, start_va: VirtAddr, end_va: VirtAddr) -> Option<()> {
+        let start_vpn = start_va.floor();
+        let end_vpn = end_va.ceil();
+        let idx = self.areas.iter().position(|area| {
+            area.vpn_range.get_start() == start_vpn && area.vpn_range.get_end() == end_vpn
+        })?;
+        let mut area = self.areas.remove(idx);
+        area.unmap(&mut self.page_table);
+        unsafe {
+            asm!("sfence.vma");
+        }
+        Some(())
     }
     /// remove a area
     pub fn remove_area_with_start_vpn(&mut self, start_vpn: VirtPageNum) {
@@ -216,6 +238,16 @@ impl MemorySet {
                 );
             }
         }
+        // map a zero-length heap area used by sbrk
+        memory_set.push(
+            MapArea::new(
+                USER_HEAP_BASE.into(),
+                USER_HEAP_BASE.into(),
+                MapType::Framed,
+                MapPermission::R | MapPermission::W | MapPermission::U,
+            ),
+            None,
+        );
         // map user stack with U flags
         let max_end_va: VirtAddr = max_end_vpn.into();
         let mut user_stack_base: usize = max_end_va.into();

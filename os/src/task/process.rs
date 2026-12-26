@@ -5,8 +5,9 @@ use super::manager::insert_into_pid2process;
 use super::TaskControlBlock;
 use super::{add_task, SignalFlags};
 use super::{pid_alloc, PidHandle};
+use crate::config::USER_HEAP_BASE;
 use crate::fs::{File, Stdin, Stdout};
-use crate::mm::{translated_refmut, MemorySet, KERNEL_SPACE};
+use crate::mm::{translated_refmut, MemorySet, VirtAddr, KERNEL_SPACE};
 use crate::sync::{Condvar, Mutex, Semaphore, UPSafeCell};
 use crate::trap::{trap_handler, TrapContext};
 use alloc::string::String;
@@ -49,6 +50,14 @@ pub struct ProcessControlBlockInner {
     pub semaphore_list: Vec<Option<Arc<Semaphore>>>,
     /// condvar list
     pub condvar_list: Vec<Option<Arc<Condvar>>>,
+    /// heap bottom of the process
+    pub heap_bottom: usize,
+    /// current program break of the process
+    pub program_brk: usize,
+    /// whether deadlock detection is enabled
+    pub deadlock_detect_enabled: bool,
+    /// priority of the process
+    pub priority: isize,
 }
 
 impl ProcessControlBlockInner {
@@ -81,6 +90,27 @@ impl ProcessControlBlockInner {
     /// get a task with tid in this process
     pub fn get_task(&self, tid: usize) -> Arc<TaskControlBlock> {
         self.tasks[tid].as_ref().unwrap().clone()
+    }
+    /// change the location of the program break. return None if failed.
+    pub fn change_program_brk(&mut self, size: i32) -> Option<usize> {
+        let old_break = self.program_brk;
+        let new_brk = self.program_brk as isize + size as isize;
+        if new_brk < self.heap_bottom as isize {
+            return None;
+        }
+        let result = if size < 0 {
+            self.memory_set
+                .shrink_to(VirtAddr::from(self.heap_bottom), VirtAddr::from(new_brk as usize))
+        } else {
+            self.memory_set
+                .append_to(VirtAddr::from(self.heap_bottom), VirtAddr::from(new_brk as usize))
+        };
+        if result {
+            self.program_brk = new_brk as usize;
+            Some(old_break)
+        } else {
+            None
+        }
     }
 }
 
@@ -119,6 +149,10 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    heap_bottom: USER_HEAP_BASE,
+                    program_brk: USER_HEAP_BASE,
+                    deadlock_detect_enabled: false,
+                    priority: 16,
                 })
             },
         });
@@ -161,7 +195,12 @@ impl ProcessControlBlock {
         let new_token = memory_set.token();
         // substitute memory_set
         trace!("kernel: exec .. substitute memory_set");
-        self.inner_exclusive_access().memory_set = memory_set;
+        {
+            let mut inner = self.inner_exclusive_access();
+            inner.memory_set = memory_set;
+            inner.heap_bottom = USER_HEAP_BASE;
+            inner.program_brk = USER_HEAP_BASE;
+        }
         // then we alloc user resource for main thread again
         // since memory_set has been changed
         trace!("kernel: exec .. alloc user resource for main thread again");
@@ -245,6 +284,10 @@ impl ProcessControlBlock {
                     mutex_list: Vec::new(),
                     semaphore_list: Vec::new(),
                     condvar_list: Vec::new(),
+                    heap_bottom: parent.heap_bottom,
+                    program_brk: parent.program_brk,
+                    deadlock_detect_enabled: false,
+                    priority: parent.priority,
                 })
             },
         });
@@ -276,6 +319,13 @@ impl ProcessControlBlock {
         insert_into_pid2process(child.getpid(), Arc::clone(&child));
         // add this thread to scheduler
         add_task(task);
+        child
+    }
+    /// Create a new process from elf data as a child of `self`.
+    pub fn spawn(self: &Arc<Self>, elf_data: &[u8]) -> Arc<Self> {
+        let child = Self::new(elf_data);
+        child.inner_exclusive_access().parent = Some(Arc::downgrade(self));
+        self.inner_exclusive_access().children.push(Arc::clone(&child));
         child
     }
     /// get pid

@@ -18,6 +18,8 @@ pub struct Inode {
     block_id: usize,
     /// The offset of the inode in the block
     block_offset: usize,
+    /// The id of the inode
+    inode_id: u32,
     /// The file system
     fs: Arc<Mutex<EasyFileSystem>>,
     /// The block device
@@ -31,12 +33,14 @@ impl Inode {
     pub fn new(
         block_id: u32,
         block_offset: usize,
+        inode_id: u32,
         fs: Arc<Mutex<EasyFileSystem>>,
         block_device: Arc<dyn BlockDevice>,
     ) -> Self {
         Self {
             block_id: block_id as usize,
             block_offset,
+            inode_id,
             fs,
             block_device,
         }
@@ -79,6 +83,7 @@ impl Inode {
                 Arc::new(Self::new(
                     block_id,
                     block_offset,
+                    inode_id,
                     self.fs.clone(),
                     self.block_device.clone(),
                 ))
@@ -145,6 +150,7 @@ impl Inode {
         Some(Arc::new(Self::new(
             block_id,
             block_offset,
+            new_inode_id,
             self.fs.clone(),
             self.block_device.clone(),
         )))
@@ -196,5 +202,109 @@ impl Inode {
             }
         });
         block_cache_sync_all();
+    }
+    /// Get the id of this inode
+    pub fn inode_id(&self) -> u32 {
+        self.inode_id
+    }
+    /// Get the number of hard links of this inode
+    pub fn nlink(&self) -> u32 {
+        self.read_disk_inode(|disk_inode| disk_inode.nlink)
+    }
+    /// Whether this inode is a directory
+    pub fn is_dir(&self) -> bool {
+        self.read_disk_inode(|disk_inode| disk_inode.is_dir())
+    }
+    /// Create a hard link `new_name` in this directory pointing to `old_name`.
+    pub fn link(&self, old_name: &str, new_name: &str) -> Option<()> {
+        let mut fs = self.fs.lock();
+        let old_id = self.modify_disk_inode(|root_inode| {
+            assert!(root_inode.is_dir());
+            self.find_inode_id(old_name, root_inode)
+        })?;
+        if self
+            .modify_disk_inode(|root_inode| self.find_inode_id(new_name, root_inode))
+            .is_some()
+        {
+            return None;
+        }
+        // increase the hard link count of the target inode
+        let (block_id, block_offset) = fs.get_disk_inode_pos(old_id);
+        get_block_cache(block_id as usize, Arc::clone(&self.block_device))
+            .lock()
+            .modify(block_offset, |inode: &mut DiskInode| {
+                inode.nlink += 1;
+            });
+        // append a new directory entry in this directory
+        self.modify_disk_inode(|root_inode| {
+            assert!(root_inode.is_dir());
+            let file_count = (root_inode.size as usize) / DIRENT_SZ;
+            let new_size = ((file_count + 1) * DIRENT_SZ) as u32;
+            self.increase_size(new_size, root_inode, &mut fs);
+            let dirent = DirEntry::new(new_name, old_id);
+            root_inode.write_at(file_count * DIRENT_SZ, dirent.as_bytes(), &self.block_device);
+        });
+        block_cache_sync_all();
+        Some(())
+    }
+    /// Remove the directory entry `name` from this directory.
+    pub fn unlink(&self, name: &str) -> Option<()> {
+        let mut fs = self.fs.lock();
+        let found = self.modify_disk_inode(|root_inode| {
+            assert!(root_inode.is_dir());
+            let file_count = (root_inode.size as usize) / DIRENT_SZ;
+            let mut dirent = DirEntry::empty();
+            for i in 0..file_count {
+                if root_inode.read_at(DIRENT_SZ * i, dirent.as_bytes_mut(), &self.block_device)
+                    != DIRENT_SZ
+                {
+                    break;
+                }
+                if dirent.name() == name {
+                    return Some((i, dirent.inode_id()));
+                }
+            }
+            None
+        })?;
+        let (idx, inode_id) = found;
+        // compact the directory entries
+        self.modify_disk_inode(|root_inode| {
+            let file_count = (root_inode.size as usize) / DIRENT_SZ;
+            let mut buf = [0u8; DIRENT_SZ];
+            for i in idx..file_count.saturating_sub(1) {
+                root_inode.read_at(DIRENT_SZ * (i + 1), &mut buf, &self.block_device);
+                root_inode.write_at(DIRENT_SZ * i, &buf, &self.block_device);
+            }
+            let zeros = [0u8; DIRENT_SZ];
+            root_inode.write_at(
+                DIRENT_SZ * (file_count - 1),
+                &zeros,
+                &self.block_device,
+            );
+            root_inode.size -= DIRENT_SZ as u32;
+        });
+        // decrease the hard link count of the target inode
+        let (block_id, block_offset) = fs.get_disk_inode_pos(inode_id);
+        let blocks_to_dealloc =
+            get_block_cache(block_id as usize, Arc::clone(&self.block_device))
+                .lock()
+                .modify(block_offset, |inode: &mut DiskInode| {
+                    if inode.nlink > 0 {
+                        inode.nlink -= 1;
+                    }
+                    if inode.nlink == 0 {
+                        Some(inode.clear_size(&self.block_device))
+                    } else {
+                        None
+                    }
+                });
+        if let Some(blocks) = blocks_to_dealloc {
+            for block in blocks {
+                fs.dealloc_data(block);
+            }
+            fs.dealloc_inode(inode_id);
+        }
+        block_cache_sync_all();
+        Some(())
     }
 }

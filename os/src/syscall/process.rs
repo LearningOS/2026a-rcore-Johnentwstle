@@ -1,10 +1,15 @@
 use crate::{
+    config::{PAGE_SIZE, PAGE_SIZE_BITS},
     fs::{open_file, OpenFlags},
-    mm::{translated_ref, translated_refmut, translated_str},
+    mm::{
+        translated_byte_buffer, translated_ref, translated_refmut, translated_str, MapPermission,
+        VirtAddr, VirtPageNum,
+    },
     task::{
         current_process, current_task, current_user_token, exit_current_and_run_next, pid2process,
         suspend_current_and_run_next, SignalFlags,
     },
+    timer::get_time_us,
 };
 use alloc::{string::String, sync::Arc, vec::Vec};
 
@@ -147,67 +152,154 @@ pub fn sys_kill(pid: usize, signal: u32) -> isize {
 }
 
 /// get_time syscall
-///
-/// YOUR JOB: get time with second and microsecond
-/// HINT: You might reimplement it with virtual memory management.
-/// HINT: What if [`TimeVal`] is splitted by two pages ?
-pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
+pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
     trace!(
-        "kernel:pid[{}] sys_get_time NOT IMPLEMENTED",
+        "kernel:pid[{}] sys_get_time",
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
-    -1
+    let us = get_time_us();
+    let sec = us / 1_000_000;
+    let usec = us % 1_000_000;
+    let mut all = [0u8; core::mem::size_of::<TimeVal>()];
+    let size = core::mem::size_of::<usize>();
+    all[..size].copy_from_slice(&sec.to_le_bytes());
+    all[size..].copy_from_slice(&usec.to_le_bytes());
+    let buffers = translated_byte_buffer(
+        current_user_token(),
+        ts as *const u8,
+        core::mem::size_of::<TimeVal>(),
+    );
+    let mut written = 0usize;
+    for buffer in buffers {
+        let n = buffer.len();
+        buffer.copy_from_slice(&all[written..written + n]);
+        written += n;
+    }
+    0
 }
 
 /// mmap syscall
-///
-/// YOUR JOB: Implement mmap.
-pub fn sys_mmap(_start: usize, _len: usize, _port: usize) -> isize {
+pub fn sys_mmap(start: usize, len: usize, port: usize) -> isize {
     trace!(
-        "kernel:pid[{}] sys_mmap NOT IMPLEMENTED",
+        "kernel:pid[{}] sys_mmap",
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
-    -1
+    if len == 0 {
+        return -1;
+    }
+    if port == 0 || (port & !0x7) != 0 {
+        return -1;
+    }
+    let mut map_perm = MapPermission::U;
+    if port & 0x1 != 0 {
+        map_perm |= MapPermission::R;
+    }
+    if port & 0x2 != 0 {
+        map_perm |= MapPermission::W;
+    }
+    if port & 0x4 != 0 {
+        map_perm |= MapPermission::X;
+    }
+    let process = current_process();
+    let mut process_inner = process.inner_exclusive_access();
+    let (start_vpn, end_vpn) = if start == 0 {
+        let pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+        let mut cand = VirtAddr::from(0x1_0000_0000usize).floor();
+        loop {
+            let end = VirtPageNum(cand.0 + pages);
+            if !process_inner.memory_set.has_overlap(cand, end) {
+                break (cand, end);
+            }
+            cand = VirtPageNum(cand.0 + 1);
+        }
+    } else {
+        let start_va = VirtAddr::from(start);
+        if start_va.page_offset() != 0 {
+            return -1;
+        }
+        (start_va.floor(), VirtAddr::from(start + len).ceil())
+    };
+    if process_inner
+        .memory_set
+        .has_overlap(start_vpn, end_vpn)
+    {
+        return -1;
+    }
+    process_inner
+        .memory_set
+        .insert_framed_area(start_vpn.into(), end_vpn.into(), map_perm);
+    if start == 0 {
+        (start_vpn.0 << PAGE_SIZE_BITS) as isize
+    } else {
+        0
+    }
 }
 
 /// munmap syscall
-///
-/// YOUR JOB: Implement munmap.
-pub fn sys_munmap(_start: usize, _len: usize) -> isize {
+pub fn sys_munmap(start: usize, len: usize) -> isize {
     trace!(
-        "kernel:pid[{}] sys_munmap NOT IMPLEMENTED",
+        "kernel:pid[{}] sys_munmap",
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
-    -1
+    if len == 0 {
+        return -1;
+    }
+    let start_va = VirtAddr::from(start);
+    if start_va.page_offset() != 0 {
+        return -1;
+    }
+    let end_va = VirtAddr::from(start + len);
+    let process = current_process();
+    let mut process_inner = process.inner_exclusive_access();
+    match process_inner.memory_set.remove_framed_area(start_va, end_va) {
+        Some(()) => 0,
+        None => -1,
+    }
 }
 
 /// change data segment size
-// pub fn sys_sbrk(size: i32) -> isize {
-//     trace!("kernel:pid[{}] sys_sbrk", current_task().unwrap().process.upgrade().unwrap().getpid());
-//     if let Some(old_brk) = current_task().unwrap().change_program_brk(size) {
-//         old_brk as isize
-//     } else {
-//     -1
-// }
-
-/// spawn syscall
-/// YOUR JOB: Implement spawn.
-/// HINT: fork + exec =/= spawn
-pub fn sys_spawn(_path: *const u8) -> isize {
+pub fn sys_sbrk(size: i32) -> isize {
     trace!(
-        "kernel:pid[{}] sys_spawn NOT IMPLEMENTED",
+        "kernel:pid[{}] sys_sbrk",
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
-    -1
+    let process = current_process();
+    let mut process_inner = process.inner_exclusive_access();
+    if let Some(old_brk) = process_inner.change_program_brk(size) {
+        old_brk as isize
+    } else {
+        -1
+    }
+}
+
+/// spawn syscall
+pub fn sys_spawn(path: *const u8) -> isize {
+    trace!(
+        "kernel:pid[{}] sys_spawn",
+        current_task().unwrap().process.upgrade().unwrap().getpid()
+    );
+    let token = current_user_token();
+    let path = translated_str(token, path);
+    if let Some(app_inode) = open_file(path.as_str(), OpenFlags::RDONLY) {
+        let all_data = app_inode.read_all();
+        let process = current_process();
+        let child = process.spawn(all_data.as_slice());
+        child.getpid() as isize
+    } else {
+        -1
+    }
 }
 
 /// set priority syscall
-///
-/// YOUR JOB: Set task priority
-pub fn sys_set_priority(_prio: isize) -> isize {
+pub fn sys_set_priority(prio: isize) -> isize {
     trace!(
-        "kernel:pid[{}] sys_set_priority NOT IMPLEMENTED",
+        "kernel:pid[{}] sys_set_priority",
         current_task().unwrap().process.upgrade().unwrap().getpid()
     );
-    -1
+    if prio < 2 {
+        return -1;
+    }
+    let process = current_process();
+    process.inner_exclusive_access().priority = prio;
+    prio
 }

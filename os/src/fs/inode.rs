@@ -1,4 +1,4 @@
-use super::File;
+use super::{File, Stat, StatMode};
 use crate::drivers::BLOCK_DEVICE;
 use crate::mm::UserBuffer;
 use crate::sync::UPSafeCell;
@@ -95,6 +95,16 @@ impl OpenFlags {
     }
 }
 
+/// Create a hard link from `old_name` to `new_name`
+pub fn link_file(old_name: &str, new_name: &str) -> Option<()> {
+    ROOT_INODE.link(old_name, new_name)
+}
+
+/// Remove the hard link `name`
+pub fn unlink_file(name: &str) -> Option<()> {
+    ROOT_INODE.unlink(name)
+}
+
 /// Open a file
 pub fn open_file(name: &str, flags: OpenFlags) -> Option<Arc<OSInode>> {
     trace!("kernel: open_file: name = {}, flags = {:?}", name, flags);
@@ -156,5 +166,19 @@ impl File for OSInode {
             total_write_size += write_size;
         }
         total_write_size
+    }
+    fn stat(&self) -> Stat {
+        let inner = self.inner.exclusive_access();
+        let inode = &inner.inode;
+        let mut stat = Stat::new();
+        stat.dev = 0;
+        stat.ino = inode.inode_id() as u64;
+        stat.mode = if inode.is_dir() {
+            StatMode::DIR
+        } else {
+            StatMode::FILE
+        };
+        stat.nlink = inode.nlink();
+        stat
     }
 }
