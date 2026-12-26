@@ -2,12 +2,17 @@
 use alloc::sync::Arc;
 
 use crate::{
+    config::PAGE_SIZE,
     loader::get_app_data_by_name,
-    mm::{translated_refmut, translated_str},
+    mm::{
+        translated_byte_buffer, translated_refmut, translated_str, MapPermission, VirtAddr,
+        VirtPageNum,
+    },
     task::{
         add_task, current_task, current_user_token, exit_current_and_run_next,
-        suspend_current_and_run_next,
+        suspend_current_and_run_next, TaskControlBlock,
     },
+    timer::get_time_us,
 };
 
 #[repr(C)]
@@ -105,30 +110,96 @@ pub fn sys_waitpid(pid: isize, exit_code_ptr: *mut i32) -> isize {
 /// YOUR JOB: get time with second and microsecond
 /// HINT: You might reimplement it with virtual memory management.
 /// HINT: What if [`TimeVal`] is splitted by two pages ?
-pub fn sys_get_time(_ts: *mut TimeVal, _tz: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_get_time NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
+pub fn sys_get_time(ts: *mut TimeVal, _tz: usize) -> isize {
+    let us = get_time_us();
+    let sec = us / 1_000_000;
+    let usec = us % 1_000_000;
+    // write the TimeVal through the page table (it may be split by two pages)
+    let mut all = [0u8; core::mem::size_of::<TimeVal>()];
+    all[..8].copy_from_slice(&sec.to_le_bytes());
+    all[8..].copy_from_slice(&usec.to_le_bytes());
+    let buffers = translated_byte_buffer(
+        current_user_token(),
+        ts as *const u8,
+        core::mem::size_of::<TimeVal>(),
     );
-    -1
+    let mut written = 0usize;
+    for buffer in buffers {
+        let n = buffer.len();
+        buffer.copy_from_slice(&all[written..written + n]);
+        written += n;
+    }
+    0
 }
 
 /// YOUR JOB: Implement mmap.
-pub fn sys_mmap(_start: usize, _len: usize, _port: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_mmap NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+pub fn sys_mmap(start: usize, len: usize, port: usize) -> isize {
+    if len == 0 {
+        return -1;
+    }
+    if port == 0 || (port & !0x7) != 0 {
+        return -1;
+    }
+    let mut map_perm = MapPermission::U;
+    if port & 0x1 != 0 {
+        map_perm |= MapPermission::R;
+    }
+    if port & 0x2 != 0 {
+        map_perm |= MapPermission::W;
+    }
+    if port & 0x4 != 0 {
+        map_perm |= MapPermission::X;
+    }
+    let task = current_task().unwrap();
+    // ---- access current PCB exclusively
+    let mut inner = task.inner_exclusive_access();
+    let memory_set = &mut inner.memory_set;
+    let (start_vpn, end_vpn) = if start == 0 {
+        // choose a free page range for the caller
+        let pages = (len + PAGE_SIZE - 1) / PAGE_SIZE;
+        let mut cand = VirtAddr::from(0x1_0000_0000usize).floor();
+        loop {
+            let end = VirtPageNum(cand.0 + pages);
+            if !memory_set.has_overlap(cand, end) {
+                break (cand, end);
+            }
+            cand = VirtPageNum(cand.0 + 1);
+        }
+    } else {
+        let start_va = VirtAddr::from(start);
+        if start_va.page_offset() != 0 {
+            return -1;
+        }
+        (start_va.floor(), VirtAddr::from(start + len).ceil())
+    };
+    if memory_set.has_overlap(start_vpn, end_vpn) {
+        return -1;
+    }
+    memory_set.insert_framed_area(start_vpn.into(), end_vpn.into(), map_perm);
+    if start == 0 {
+        (start_vpn.0 << 12) as isize
+    } else {
+        0
+    }
 }
 
 /// YOUR JOB: Implement munmap.
-pub fn sys_munmap(_start: usize, _len: usize) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_munmap NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+pub fn sys_munmap(start: usize, len: usize) -> isize {
+    if len == 0 {
+        return -1;
+    }
+    let start_va = VirtAddr::from(start);
+    if start_va.page_offset() != 0 {
+        return -1;
+    }
+    let end_va = VirtAddr::from(start + len);
+    let task = current_task().unwrap();
+    // ---- access current PCB exclusively
+    let mut inner = task.inner_exclusive_access();
+    match inner.memory_set.remove_framed_area(start_va, end_va) {
+        Some(()) => 0,
+        None => -1,
+    }
 }
 
 /// change data segment size
@@ -143,19 +214,46 @@ pub fn sys_sbrk(size: i32) -> isize {
 
 /// YOUR JOB: Implement spawn.
 /// HINT: fork + exec =/= spawn
-pub fn sys_spawn(_path: *const u8) -> isize {
-    trace!(
-        "kernel:pid[{}] sys_spawn NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
-    );
-    -1
+pub fn sys_spawn(path: *const u8) -> isize {
+    let token = current_user_token();
+    let path = translated_str(token, path);
+    if let Some(data) = get_app_data_by_name(path.as_str()) {
+        let task = current_task().unwrap();
+        // spawn creates a brand-new address space instead of copying the parent's
+        let new_task = Arc::new(TaskControlBlock::new(data));
+        let new_pid = new_task.pid.0;
+        // ---- access parent PCB exclusively
+        let mut parent_inner = task.inner_exclusive_access();
+        parent_inner.children.push(new_task.clone());
+        // ---- release parent PCB
+        drop(parent_inner);
+        // ++++ access child PCB exclusively
+        let mut child_inner = new_task.inner_exclusive_access();
+        child_inner.parent = Some(Arc::downgrade(&task));
+        // ++++ release child PCB
+        drop(child_inner);
+        // add new task to scheduler
+        add_task(new_task);
+        new_pid as isize
+    } else {
+        -1
+    }
 }
 
 // YOUR JOB: Set task priority.
-pub fn sys_set_priority(_prio: isize) -> isize {
+pub fn sys_set_priority(prio: isize) -> isize {
+    // ch5_setprio.rs expects: prio <= 1 fails, success returns the priority just set
+    if prio < 2 {
+        return -1;
+    }
+    let task = current_task().unwrap();
+    let mut inner = task.inner_exclusive_access();
     trace!(
-        "kernel:pid[{}] sys_set_priority NOT IMPLEMENTED",
-        current_task().unwrap().pid.0
+        "kernel:pid[{}] sys_set_priority prio:{} old:{}",
+        task.pid.0,
+        prio,
+        inner.priority
     );
-    -1
+    inner.priority = prio;
+    prio
 }

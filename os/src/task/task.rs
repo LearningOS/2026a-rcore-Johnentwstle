@@ -63,6 +63,9 @@ pub struct TaskControlBlockInner {
     /// It is set when active exit or execution error occurs
     pub exit_code: i32,
 
+    /// Priority of the current process for scheduling
+    pub priority: isize,
+
     /// Heap bottom
     pub heap_bottom: usize,
 
@@ -116,6 +119,7 @@ impl TaskControlBlock {
                     parent: None,
                     children: Vec::new(),
                     exit_code: 0,
+                    priority: 10,
                     heap_bottom: user_sp,
                     program_brk: user_sp,
                 })
@@ -189,6 +193,7 @@ impl TaskControlBlock {
                     parent: Some(Arc::downgrade(self)),
                     children: Vec::new(),
                     exit_code: 0,
+                    priority: parent_inner.priority,
                     heap_bottom: parent_inner.heap_bottom,
                     program_brk: parent_inner.program_brk,
                 })
