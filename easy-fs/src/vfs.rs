@@ -41,8 +41,8 @@ impl Inode {
             .lock()
             .modify(self.block_offset, f)
     }
-    /// Find inode under a disk inode by name
-    fn find_inode_id(&self, name: &str, disk_inode: &DiskInode) -> Option<u32> {
+    /// Find inode under a disk inode by name, also returning the index of its directory entry
+    fn find_inode_id_index(&self, name: &str, disk_inode: &DiskInode) -> Option<(usize, u32)> {
         // assert it is a directory
         assert!(disk_inode.is_dir());
         let file_count = (disk_inode.size as usize) / DIRENT_SZ;
@@ -53,10 +53,15 @@ impl Inode {
                 DIRENT_SZ,
             );
             if dirent.name() == name {
-                return Some(dirent.inode_id() as u32);
+                return Some((i, dirent.inode_id()));
             }
         }
         None
+    }
+    /// Find inode under a disk inode by name
+    fn find_inode_id(&self, name: &str, disk_inode: &DiskInode) -> Option<u32> {
+        self.find_inode_id_index(name, disk_inode)
+            .map(|(_, inode_id)| inode_id)
     }
     /// Find inode under current inode by name
     pub fn find(&self, name: &str) -> Option<Arc<Inode>> {
@@ -72,6 +77,105 @@ impl Inode {
                 ))
             })
         })
+    }
+    /// Get the inode id of current inode
+    pub fn get_inode_id(&self) -> u32 {
+        let fs = self.fs.lock();
+        fs.get_inode_id(self.block_id, self.block_offset)
+    }
+    /// Get the number of hard links of current inode
+    pub fn get_nlink(&self) -> u32 {
+        self.read_disk_inode(|disk_inode| disk_inode.nlink) as u32
+    }
+    /// Whether current inode is a directory
+    pub fn is_dir(&self) -> bool {
+        self.read_disk_inode(|disk_inode| disk_inode.is_dir())
+    }
+    /// Create a hard link named `new_name` in current directory pointing to `old_name`
+    pub fn link(&self, old_name: &str, new_name: &str) -> bool {
+        let mut fs = self.fs.lock();
+        let old_inode_id = match self.read_disk_inode(|disk_inode| {
+            if self.find_inode_id(new_name, disk_inode).is_some() {
+                None
+            } else {
+                self.find_inode_id(old_name, disk_inode)
+            }
+        }) {
+            Some(inode_id) => inode_id,
+            None => return false,
+        };
+        // increase the link count of the old inode
+        let (old_block_id, old_block_offset) = fs.get_disk_inode_pos(old_inode_id);
+        get_block_cache(old_block_id as usize, Arc::clone(&self.block_device))
+            .lock()
+            .modify(old_block_offset, |old_inode: &mut DiskInode| {
+                old_inode.nlink += 1;
+            });
+        // append a new directory entry pointing to the old inode
+        self.modify_disk_inode(|root_inode: &mut DiskInode| {
+            let file_count = (root_inode.size as usize) / DIRENT_SZ;
+            let new_size = (file_count + 1) * DIRENT_SZ;
+            self.increase_size(new_size as u32, root_inode, &mut fs);
+            let dirent = DirEntry::new(new_name, old_inode_id);
+            root_inode.write_at(file_count * DIRENT_SZ, dirent.as_bytes(), &self.block_device);
+        });
+        block_cache_sync_all();
+        true
+    }
+    /// Remove the directory entry `name` from current directory
+    pub fn unlink(&self, name: &str) -> bool {
+        let mut fs = self.fs.lock();
+        let (idx, inode_id) = match self
+            .read_disk_inode(|disk_inode| self.find_inode_id_index(name, disk_inode))
+        {
+            Some(pair) => pair,
+            None => return false,
+        };
+        // remove the directory entry by moving the last entry into its slot
+        self.modify_disk_inode(|disk_inode: &mut DiskInode| {
+            assert!(disk_inode.is_dir());
+            let file_count = (disk_inode.size as usize) / DIRENT_SZ;
+            if idx + 1 != file_count {
+                let mut last_dirent = DirEntry::empty();
+                assert_eq!(
+                    disk_inode.read_at(
+                        (file_count - 1) * DIRENT_SZ,
+                        last_dirent.as_bytes_mut(),
+                        &self.block_device,
+                    ),
+                    DIRENT_SZ,
+                );
+                disk_inode.write_at(
+                    idx * DIRENT_SZ,
+                    last_dirent.as_bytes(),
+                    &self.block_device,
+                );
+            }
+            disk_inode.size -= DIRENT_SZ as u32;
+        });
+        // decrease the link count of the target inode
+        let (block_id, block_offset) = fs.get_disk_inode_pos(inode_id);
+        let (nlink, size) = get_block_cache(block_id as usize, Arc::clone(&self.block_device))
+            .lock()
+            .modify(block_offset, |disk_inode: &mut DiskInode| {
+                disk_inode.nlink -= 1;
+                (disk_inode.nlink, disk_inode.size)
+            });
+        if nlink == 0 {
+            // no directory entry refers to this inode anymore: free its data and inode
+            let data_blocks = get_block_cache(block_id as usize, Arc::clone(&self.block_device))
+                .lock()
+                .modify(block_offset, |disk_inode: &mut DiskInode| {
+                    disk_inode.clear_size(&self.block_device)
+                });
+            assert_eq!(data_blocks.len(), DiskInode::total_blocks(size) as usize);
+            for data_block in data_blocks {
+                fs.dealloc_data(data_block);
+            }
+            fs.dealloc_inode(inode_id);
+        }
+        block_cache_sync_all();
+        true
     }
     /// Increase the size of a disk inode
     fn increase_size(
